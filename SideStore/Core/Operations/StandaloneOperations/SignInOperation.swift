@@ -92,7 +92,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             if !AuthManager.shared.hasStoredPassword &&
                !AuthManager.shared.hasStoredXcodeToken
             {
-                await AuthManager.shared.signOut()
+                await AuthManager.shared.signOut(removeStoredAccount: false)
             }
             try? await self.finalizeAuthentication(result: .failure(error))
             throw error
@@ -109,6 +109,18 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
 
         // Resolve Team & Save State
         let team = try await self.fetchTeam(for: account, session: session)
+        if let certificate = CertificateManager.shared.activeCertificate?.certificate,
+           let der = certificate.data {
+            let subject = parseCertificate(derData: der).subject
+            let previousTeams = await DatabaseManager.shared.persistentContainer.performBackgroundTask { context in
+                Team.all(in: context).map(\.identifier)
+            }
+            if previousTeams.contains(where: { $0 != team.identifier && subject.contains("Organizational Unit=" + $0) }) {
+                // A credential saved by the old multi-account implementation
+                // can belong to a different known developer team.
+                CertificateManager.shared.clearActiveCertificate()
+            }
+        }
         try await self.saveTeamAndAccount(team, makeActive: true)
         reportProgress(stepWeight * 2)
 
@@ -148,6 +160,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
         self.appleIDEmailAddress = appleID
         
+        try AccountCredentialStore.shared.prepareSignIn(email: appleID)
         let anisetteData = try await self.getAnisetteData()
         let handler = self.signInHandler
         

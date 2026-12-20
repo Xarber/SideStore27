@@ -118,7 +118,8 @@ class ImportExport {
             let decryptedData = try AES.GCM.open(sealedBox, using: key)
             let account = try Foundation.JSONDecoder().decode(ImportedAccount.self, from: decryptedData)
             
-            await AuthManager.shared.signOut()
+            await AccountCredentialStore.shared.captureActiveAccount()
+            await AuthManager.shared.signOut(removeStoredAccount: false)
             AuthManager.shared.currentAppleID = account.email
             if let pass = account.password, !pass.isEmpty {
                 AuthManager.shared.password = pass
@@ -283,7 +284,8 @@ extension ImportExport {
         let accountData = try Data(contentsOf: file)
         let account = try Foundation.JSONDecoder().decode(ImportedAccount.self, from: accountData)
         
-        await AuthManager.shared.signOut()
+        await AccountCredentialStore.shared.captureActiveAccount()
+        await AuthManager.shared.signOut(removeStoredAccount: false)
         AuthManager.shared.currentAppleID = account.email
         AuthManager.shared.password = account.password
         AnisetteConfigManager.shared.anisetteAdiBlob = account.anisetteAdiBlob

@@ -64,11 +64,13 @@ public final class AuthManager: @unchecked Sendable {
     }
     
     public func signOut(
+        removeStoredAccount: Bool = true,
         keepCertificate: Bool = false,
         keepAnisetteData: Bool = true,
         keepAnisetteHeaders: Bool = true,
         keepSideSignHeaders: Bool = true
     ) async {
+        if removeStoredAccount { await AccountCredentialStore.shared.forgetActiveAccount() }
         self.session = nil
         self.team = nil
         if !keepCertificate {
@@ -102,9 +104,13 @@ public final class AuthManager: @unchecked Sendable {
     
     @discardableResult
     public func getAuthenticatedSession() async throws -> ALTAppleAPISession {
-        return try await TaskChainCoalescer.shared.coalesce(key: "apple_auth_session") {
-            guard let adsid = self.adsid,                           // directory services id
-                  let xcodeToken = self.xcodeToken else             // xcode token
+        let identity = RefreshIdentity.current
+        guard let dsid = identity?.adsid ?? self.adsid,
+              let token = identity?.token ?? self.xcodeToken else { throw OperationError.notAuthenticated }
+        let key = identity?.sessionKey ?? dsid
+        return try await TaskChainCoalescer.shared.coalesce(key: "apple_auth_session_\(key)") {
+            guard !dsid.isEmpty,                           // directory services id
+                  !token.isEmpty else             // xcode token
             {
                 debugLog("[AuthManager] No stored tokens found.")
                 throw OperationError.notAuthenticated
@@ -113,17 +119,18 @@ public final class AuthManager: @unchecked Sendable {
             let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
             
             let session = ALTAppleAPISession(
-                dsid: adsid,
-                authToken: xcodeToken,
+                dsid: dsid,
+                authToken: token,
                 anisetteData: anisetteData,
                 xcodeVersion: xcodeVersion
             )
-            self.session = session
+            if identity == nil { self.session = session }
             return session
         }
     }
 
     public func getAuthenticatedTeam() async throws -> ALTTeam {
+        if let identity = RefreshIdentity.current { return identity.team }
         if let team = self.team {
             return team
         }
@@ -169,11 +176,24 @@ public final class AuthManager: @unchecked Sendable {
             skipHowTos: skipHowTos,
             commandTarget: commandTarget
         )
-        let result = try await signInOperation.execute()
+        let previous = await AccountCredentialStore.shared.currentAccountIdentifier()
+        defer { AccountCredentialStore.shared.finishSignIn() }
+        let result: SignInResult
+        do {
+            result = try await signInOperation.execute()
+        } catch {
+            if let previous {
+                try await AccountCredentialStore.shared.activate(identifier: previous, captureOutgoing: false)
+            } else {
+                await signOut(removeStoredAccount: false, keepAnisetteData: false)
+            }
+            throw error
+        }
         self.team = result.team
         self.session = result.session
         let accountIdentifier = result.team.account?.identifier ?? result.team.identifier
-        AccountCredentialStore.shared.captureCurrentAccount(identifier: accountIdentifier)
+        AccountCredentialStore.shared.captureCurrentAccount(identifier: accountIdentifier, teamID: result.team.identifier)
+        NotificationCenter.default.post(name: .signingAccountDidChange, object: accountIdentifier)
         return result
     }
     

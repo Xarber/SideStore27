@@ -9,7 +9,7 @@ import Foundation
 import AnisetteKit
 import SideSign
 
-public struct AnisetteConfig: Codable, Equatable {
+public struct AnisetteConfig: Codable, Equatable, Sendable {
     public var clientInfo: String
     public var userAgent: String
     public var customDeviceID: String?
@@ -47,13 +47,19 @@ public actor AnisetteConfigManager {
     public static let shared = AnisetteConfigManager()
     
     public nonisolated var anisetteIdentifier: String? {
-        get { Keychain.shared.identifier }
+        get { RefreshIdentity.current?.anisetteID ?? Keychain.shared.identifier }
         set { Keychain.shared.identifier = newValue }
     }
     
     public nonisolated var anisetteAdiBlob: String? {
-        get { Keychain.shared.adiPb }
-        set { Keychain.shared.adiPb = newValue }
+        get {
+            if let identity = RefreshIdentity.current { return identity.adiBlob }
+            return Keychain.shared.adiPb
+        }
+        set {
+            if let identity = RefreshIdentity.current { identity.adiBlob = newValue }
+            else { Keychain.shared.adiPb = newValue }
+        }
     }
     
     public func resolveDeviceIdentifier() -> UUID {
@@ -110,7 +116,8 @@ public actor AnisetteConfigManager {
         }
     }
     
-    public func loadConfig() -> AnisetteConfig {
+    public nonisolated func loadConfig() -> AnisetteConfig {
+        if let identity = RefreshIdentity.current { return identity.headers }
         let ud = UserDefaults.standard
         let udClientInfo   = ud.customAnisetteClientInfo
         let udUserAgent    = ud.customAnisetteUserAgent
@@ -171,7 +178,7 @@ public actor AnisetteConfigManager {
         return loadConfig().customXcodeVersion ?? "26.0 (26A242)"
     }
     
-    public func saveConfig(_ config: AnisetteConfig) {
+    public nonisolated func saveConfig(_ config: AnisetteConfig) {
         let encoder = Foundation.JSONEncoder()
         encoder.outputFormatting = .prettyPrinted
         if let data = try? encoder.encode(config) {

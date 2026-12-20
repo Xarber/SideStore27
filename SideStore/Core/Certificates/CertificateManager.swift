@@ -19,7 +19,7 @@ public struct ActiveSigningCertificate: Sendable {
         certificate.serialNumber
     }
 
-    fileprivate init(certificate: ALTCertificate, p12Data: Data, password: String?) {
+    init(certificate: ALTCertificate, p12Data: Data, password: String?) {
         self.certificate = certificate
         self.p12Data = p12Data
         self.password = password
@@ -32,7 +32,11 @@ public final class CertificateManager: @unchecked Sendable {
     private let serialsKey = "importedCertificateSerials"
     private let metadataPrefix = "certMetadata_"
     
-    public private(set) var activeCertificate: ActiveSigningCertificate?
+    private var selectedCertificate: ActiveSigningCertificate?
+    public private(set) var activeCertificate: ActiveSigningCertificate? {
+        get { RefreshIdentity.current?.certificate ?? selectedCertificate }
+        set { selectedCertificate = newValue }
+    }
     
     private init() {
         _ = try? loadActiveCertificate()

@@ -291,7 +291,6 @@ struct DeviceCenterView: View {
         }
         isManagingAccounts = true
         defer { isManagingAccounts = false }
-        let previousAccount = signingAccounts.first(where: \.isActive)?.id
         do {
             let result = try await AuthManager.shared.signIn(
                 presentingViewController: presenter,
@@ -303,9 +302,9 @@ struct DeviceCenterView: View {
             AccountCredentialStore.shared.captureCurrentAccount(identifier: identifier)
             await loadSigningAccounts()
         } catch is CancellationError {
-            if let previousAccount { try? await AccountCredentialStore.shared.activate(identifier: previousAccount) }
+            await loadSigningAccounts()
         } catch {
-            if let previousAccount { try? await AccountCredentialStore.shared.activate(identifier: previousAccount) }
+            await loadSigningAccounts()
             alertMessage = "Unable to add Apple ID: \(error.localizedDescription)"
         }
     }
