@@ -1,0 +1,96 @@
+{
+  "manifestVersion": 1,
+  "uadsVersion": "sections-0-52",
+  "project": {
+    "name": "SideStore",
+    "repository": "Xarber/SideStore27",
+    "profiles": [
+      "mobile-app"
+    ],
+    "framework": "Swift UIKit and SwiftUI",
+    "platforms": [
+      "iOS",
+      "iPadOS",
+      "tvOS"
+    ],
+    "hosting": "Native app with optional StikServer relay"
+  },
+  "features": {
+    "accountRefresh": "Implemented",
+    "remoteInventory": "Implemented",
+    "onboarding": "Implemented",
+    "ideasUI": "Pending"
+  },
+  "distribution": [
+    "GitHub Actions",
+    "GitHub Releases"
+  ],
+  "quality": [
+    "scripts/test-refresh.py",
+    "scripts/validate-uads.cjs",
+    "docs/TESTING.md"
+  ],
+  "requirements": [
+    {
+      "id": "UADS-AUTH-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": "scripts/test-refresh.py"
+    },
+    {
+      "id": "UADS-DATA-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": "AltStore/Managing Apps/AppManager.swift"
+    },
+    {
+      "id": "UADS-UI-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": "AltStore/My Apps/MyAppsViewController.swift"
+    },
+    {
+      "id": "UADS-QA-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": "scripts/test-refresh.py"
+    },
+    {
+      "id": "UADS-CI-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": ".github/workflows/nightly.yml"
+    },
+    {
+      "id": "UADS-SEC-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": "SideStore/Core/DeviceApi/RemoteDeviceTargeting.swift"
+    },
+    {
+      "id": "UADS-REL-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": "docs/RELEASES.md"
+    },
+    {
+      "id": "UADS-DOC-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": "docs/INDEX.md"
+    },
+    {
+      "id": "UADS-DEV-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": "docs/IDEAS.json"
+    },
+    {
+      "id": "UADS-PLAT-001",
+      "status": "Pending",
+      "applicability": "Required",
+      "evidence": "docs/TESTING.md"
+    }
+  ],
+  "exceptions": []
+}

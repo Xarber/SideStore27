@@ -1,0 +1,12 @@
+{
+  "branch": "develop",
+  "workflow": ".github/workflows/nightly.yml",
+  "channel": "nightly",
+  "artifact": "SideStore.ipa",
+  "versionSource": "Build.xcconfig",
+  "identity": [
+    "GITHUB_SHA",
+    "GITHUB_RUN_ID",
+    "MARKETING_VERSION"
+  ]
+}

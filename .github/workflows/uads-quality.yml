@@ -1,0 +1,19 @@
+name: SideStore policy checks
+on:
+  pull_request:
+    branches: [develop, testing, beta, main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: policy-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  policy:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm install --prefix "$RUNNER_TEMP/validation" --ignore-scripts ajv@8.18.0
+      - run: NODE_PATH="$RUNNER_TEMP/validation/node_modules" node scripts/validate-uads.cjs
+      - run: git ls-files -z '*.swift' | xargs -0 swiftc -frontend -parse
+      - run: python3 scripts/test-refresh.py

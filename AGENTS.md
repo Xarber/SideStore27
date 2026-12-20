@@ -1,0 +1,2 @@
+# SideStore27
+Start with docs/INDEX.md, docs/ACTIVE_TASKS.md and uads.json. Review docs/IDEAS.json for pending, approved and deferred work. Offer relevant ideas separately before implementing them. Keep develop and the fork's minimuxer pin. Do not copy real account, profile or pairing data into fixtures. Run the checks in docs/TESTING.md before a build-triggering push. Record remaining device checks separately.

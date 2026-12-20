@@ -1,0 +1,9 @@
+{
+  "unit": "ms",
+  "targets": {
+    "targetSwitchClearPreviousList": 100,
+    "cachedAccountMenu": 250,
+    "localInventoryP95": 5000
+  },
+  "measurement": "Time 20 warm operations on a physical iPhone. Exclude user prompts. Measurements pending."
+}

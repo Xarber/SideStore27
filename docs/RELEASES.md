@@ -1,0 +1,2 @@
+# Delivery
+The existing develop push runs nightly.yml and packages SideStore.ipa. Preserve the fork submodule pin when merging upstream. Confirm the run SHA, build and test outcomes, artifact, package identifiers and published checksums before relying on a nightly. A device IPA needs signing. Keep alpha and stable workflows separate. Roll back by reverting affected commits and restoring the previous submodule reference. Do not delete account records or backups to roll back.

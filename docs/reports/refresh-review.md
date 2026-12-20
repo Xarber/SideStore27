@@ -1,0 +1,7 @@
+# Multi-account refresh review, 2026-12-20
+
+Scope through 851ca7f6 includes upstream SideSign 752d1ef6, sign-in, saved credentials, anisette providers, certificate selection, device discovery, inventory, My Apps, pipeline, background intents and workflow integration. The merge retains develop and the existing Xcode runner selection. The fork of minimuxer incorporates upstream filtered pairing parsing.
+
+The previous session coalescing key was global. Account changes also retained shared provisioning state. Refresh All registered one team before all operations. Local optimistic slot estimates and stale rows could disagree with the device, and a missing remote profile alone could mark an installed app inactive. The new flow reads the device first and separates portal and signing state for each team. A missing profile no longer automatically demotes a remote app. A local profile can correct stale status. An explicit inactive backup remains recoverable.
+
+Swift 6.4.4 command-line tools parsed 414 files. The isolated production policy tests passed with synthetic account, certificate and pairing dependencies. Schema and YAML checks passed locally. These checks cover parts of UADS-AUTH-001, DATA, UI, SEC and QA. No local iOS archive, authentication, provisioning, real relay or UI interaction was performed. See TESTING.md for the physical verification matrix. The nightly build and integrated UI checks remain pending.

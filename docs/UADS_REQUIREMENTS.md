@@ -1,0 +1,2 @@
+# Verification scope
+Sections 0–52 of the supplied standards are the baseline. The registry tracks this review's high-risk areas. Pending items reference implementation and check entry points, not proof of passing. The manifest validator checks schema, references, exceptions and coverage of the registry. The existing PR and nightly workflows handle app builds. Full project compliance, change coverage, accessibility, performance measurement and on-device account and provisioning checks remain unverified.
