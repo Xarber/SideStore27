@@ -42,28 +42,42 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
 
         await CellularRefreshManager.shared.turnOffDataIfNeeded()
         let target = DeviceOperationScope.target
-        try await DeviceOperationSession.run(target: target) {
-            for batch in self.batches {
-                self.debugLog("[InjectBatchProfilesOperation] Installing \(batch.profiles.count) profile(s) for \(batch.bundleID)...")
-                for profileData in batch.profiles {
-                    try await installProvisioningProfiles(profileData)
-                }
+        do {
+            try await DeviceOperationSession.run(target: target) {
+                for batch in self.batches {
+                    self.debugLog("[InjectBatchProfilesOperation] Installing \(batch.profiles.count) profile(s) for \(batch.bundleID)...")
+                    for profileData in batch.profiles {
+                        try await installProvisioningProfiles(profileData)
+                    }
 
-                if let installedApp = batch.app, let dbContext = installedApp.managedObjectContext {
-                    self.debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
-                    try await dbContext.perform {
-                        if let certStatus = batch.certStatus {
-                            installedApp.certificateStatus = certStatus
-                        }
-                        if dbContext.hasChanges {
-                            try dbContext.save()
+                    if let installedApp = batch.app, let dbContext = installedApp.managedObjectContext {
+                        self.debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
+                        try await dbContext.perform {
+                            for data in batch.profiles {
+                                guard let profile = try? ALTProvisioningProfile(data: data) else { continue }
+                                if profile.bundleIdentifier == installedApp.resignedBundleIdentifier {
+                                    installedApp.update(provisioningProfile: profile)
+                                }
+                                for item in installedApp.appExtensions where item.bundleIdentifier == profile.bundleIdentifier {
+                                    item.update(provisioningProfile: profile)
+                                }
+                            }
+                            if let certStatus = batch.certStatus {
+                                installedApp.certificateStatus = certStatus
+                            }
+                            if dbContext.hasChanges {
+                                try dbContext.save()
+                            }
                         }
                     }
-                }
 
-                self.onAppCompleted?(batch.bundleID)
-                self.debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
+                    self.onAppCompleted?(batch.bundleID)
+                    self.debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
+                }
             }
+        } catch {
+            await CellularRefreshManager.shared.turnOnDataIfNeeded()
+            throw error
         }
         await CellularRefreshManager.shared.turnOnDataIfNeeded()
         debugLog("[InjectBatchProfilesOperation] Batch profile injection completed for all \(self.batches.count) app(s)")

@@ -25,6 +25,10 @@ final class UpdateAppCertificateOperation: BasePipelineOperation<InstallAppOpera
         let targetBundleID = self.context.installedApp?.bundleIdentifier ?? self.context.targetBundleIdentifier
         let profileToUse = self.context.overrideProvisioningProfile ?? ProfileManager.shared.getAssignedProfile(for: targetBundleID)
 
+        if let identity = RefreshIdentity.current, let profile = profileToUse,
+           profile.teamIdentifier != identity.team.identifier {
+            throw OperationError.invalidParameters("The assigned profile is from another team. Check the app’s assigned profile.")
+        }
         if let assignedProfile = profileToUse {
             debugLog("[UpdateAppCertificateOperation] Target bundle '\(targetBundleID)' using assigned profile: '\(assignedProfile.name)' (\(assignedProfile.uuid))")
             self.context.overrideProvisioningProfile = assignedProfile
@@ -46,6 +50,10 @@ final class UpdateAppCertificateOperation: BasePipelineOperation<InstallAppOpera
             }
         }
         
+        if let identity = RefreshIdentity.current, let override = self.context.overrideSigningCertificate,
+           let data = override.data, !parseCertificate(derData: data).subject.contains(identity.team.identifier) {
+            throw OperationError.invalidParameters("The app’s assigned certificate is from another team.")
+        }
         self.setProgress(100)
     }
 }

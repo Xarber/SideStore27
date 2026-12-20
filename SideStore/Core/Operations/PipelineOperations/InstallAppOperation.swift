@@ -213,6 +213,9 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
         // Phase 3: Post-install CoreData write — update refreshedDate
         if !isDifferentSideStore && !isSelfReinstall && !isSideBackup {
             await backgroundContext.perform {
+                // Once the device confirms installation, an earlier slot estimate
+                // must not demote a successfully installed local app.
+                if isInstallingOnThisDevice { installedApp.isActive = true }
                 installedApp.refreshedDate = Date()
             }
         }

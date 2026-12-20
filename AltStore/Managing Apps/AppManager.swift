@@ -78,38 +78,15 @@ final class AppManager: ObservableObject, @unchecked Sendable
         let dbBackgroundContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
 
         do {
+            let inventory = try await DeviceAppInventory.read(.local)
+            guard !self.isActivelyManagingAnyApp else { return }
             let (activeBundleIDs, activeSignatures, altStoreApp) = try await dbBackgroundContext.perform {
+                try inventory.reconcileLocal(in: dbBackgroundContext)
                 let installedApps = InstalledApp.all(in: dbBackgroundContext)
-                var altStore: InstalledApp?
 
-                #if !targetEnvironment(simulator)
-                let legacyApps = Set(UserDefaults.standard.legacySideloadedApps ?? [])
-
-                for app in installedApps {
-                    if app.bundleIdentifier == StoreApp.altstoreAppID {
-                        altStore = app
-                        continue
-                    }
-
-                    guard app.isActive, !self.isActivelyManagingApp(withBundleID: app.bundleIdentifier) else { continue }
-
-                    let isDeclared = UTType(app.installedAppUTI)?.isDeclared ?? false
-                    guard !isDeclared, !legacyApps.contains(app.bundleIdentifier) else { continue }
-
-                    CacheResignedMetadataOperation.clearCustomizations(for: app)
-                    dbBackgroundContext.delete(app)
-                    if var patched = UserDefaults.standard.patchedApps {
-                        patched.removeAll { $0 == app.bundleIdentifier }
-                        UserDefaults.standard.patchedApps = patched
-                    }
-                }
-
-                if dbBackgroundContext.hasChanges {
-                    try dbBackgroundContext.save()
-                }
-                #else
-                altStore = installedApps.first { $0.bundleIdentifier == StoreApp.altstoreAppID }
-                #endif
+                // UTI registration can lag, and remote installs share this store.
+                // Keep package references until an explicit deletion.
+                let altStore = installedApps.first { $0.bundleIdentifier == StoreApp.altstoreAppID }
 
                 let active = installedApps.filter { !$0.isDeleted }
                 let ids = Set(active.map(\.resignedBundleIdentifier))
@@ -550,26 +527,29 @@ final class AppManager: ObservableObject, @unchecked Sendable
     func refresh(_ installedApps: [InstalledApp],
                  presentingViewController: UIViewController?,
                  dbContext: NSManagedObjectContext? = nil,
-                 group: RefreshGroup? = nil) -> RefreshGroup
+                 group: RefreshGroup? = nil,
+                 target: CommandTarget? = nil,
+                 inventory: DeviceAppInventory? = nil) -> RefreshGroup
     {
         debugLog("[AppManager] refresh() called for apps: \(installedApps.map { $0.bundleIdentifier })")
         let pipelineHandler = self.makePipelineHandler(presentingViewController: presentingViewController)
         
-        let actualGroup: RefreshGroup
-        if let group = group {
-            actualGroup = group
-        } else {
-            let context = self.getValidDbContext(dbContext)
-            actualGroup = RefreshGroup(dbContext: context)
-        }
-        
+        let actualGroup = group ?? RefreshGroup(dbContext: self.getValidDbContext(dbContext))
+        let ids = installedApps.map(\.objectID)
+        let bundles = installedApps.map(\.bundleIdentifier)
         actualGroup.activeTask = Task.detached {
             do {
-                try await self.pipelineRunner.perform(installedApps.map { .refresh($0) }, handler: pipelineHandler, group: actualGroup)
+                let destination: CommandTarget
+                if let target { destination = target }
+                else { destination = await DeviceOperationScope.resolvedTarget() }
+                try await self.pipelineRunner.refresh(ids, target: destination, inventory: inventory,
+                                                      handler: pipelineHandler, group: actualGroup)
             } catch {
                 actualGroup.error = error
-                let results = Dictionary(uniqueKeysWithValues: installedApps.map { ($0.bundleIdentifier, Result<InstalledApp, Error>.failure(error)) })
-                actualGroup.completionHandler?(results)
+                for id in bundles where actualGroup.results[id] == nil {
+                    actualGroup.set(.failure(error), forAppWithBundleIdentifier: id)
+                }
+                await MainActor.run { actualGroup.completionHandler?(actualGroup.results) }
             }
         }
         
@@ -689,7 +669,11 @@ final class AppManager: ObservableObject, @unchecked Sendable
     {
         let dbBackgroundContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
         let context = StandaloneOperationContext(steps: .backgroundRefreshApps, dbBackgroundContext: dbBackgroundContext)
-        let backgroundRefreshAppsOperation = try BackgroundRefreshAppsOperation(installedApps: installedApps, context: context)
+        let ids = installedApps.map(\.objectID)
+        let candidates = dbBackgroundContext.performAndWait {
+            ids.compactMap { (try? dbBackgroundContext.existingObject(with: $0)) as? InstalledApp }
+        }
+        let backgroundRefreshAppsOperation = try BackgroundRefreshAppsOperation(installedApps: candidates, context: context)
         Task.detached {
             do {
                 backgroundRefreshAppsOperation.presentsFinishedNotification = presentsNotifications
@@ -895,3 +879,110 @@ extension AppManager: PipelineProgress, PipelineExecutionContext, PipelineErrorL
     }
 
 }
+
+// Shared by My Apps, manual refreshes and Shortcuts. Never infer installation
+// from a cached IPA, a leftover provisioning profile or another device's row.
+struct DeviceAppInventory: Sendable {
+    let apps: [RemoteDeviceOperations.InstalledApplication]
+    let installed: Set<String>
+    let expirations: [String: Date]
+    let teams: [String: String]
+    let inactive: Set<String>
+
+    static func read(_ target: CommandTarget) async throws -> Self {
+        try await DeviceOperationSession.run(target: target) {
+            if target.kind != .local {
+                let udid = try await RemoteDeviceOperations.fetchUDID()
+                guard udid.caseInsensitiveCompare(Keychain.shared.deviceUDID ?? "") != .orderedSame else {
+                    throw OperationError.invalidParameters("Select This Device to manage the current device.")
+                }
+                RemoteAppBackups.remember(udid: udid, target: target)
+            }
+            let listed = try await RemoteDeviceOperations.listApps()
+            if target.kind == .local && listed.isEmpty {
+                throw OperationError.invalidParameters("The device returned an empty app inventory.")
+            }
+            let profileData = try await profiles()
+            let apps = listed.filter {
+                $0.isBetaApp != true && !profileData.betaIDs.contains($0.bundleId) &&
+                $0.signerIdentity?.lowercased() != "apple iphone os application signing"
+            }
+            let ids = Set(apps.map(\.bundleId))
+            let inactive = target.kind == .local ? Set<String>() : RemoteAppBackups.inactive(target: target)
+            return Self(apps: apps, installed: ids, expirations: profileData.expirations,
+                        teams: profileData.teams, inactive: inactive.subtracting(ids.intersection(profileData.expirations.keys)))
+        }
+    }
+
+    func isActive(_ app: InstalledApp, local: Bool) -> Bool {
+        let id = app.resignedBundleIdentifier
+        return InventoryPolicy.active(installed: installed.contains(id), local: local,
+                                      managedActive: app.isActive, hasProfile: expirations[id] != nil,
+                                      explicitlyInactive: inactive.contains(id))
+    }
+
+    func reconcileLocal(in context: NSManagedObjectContext) throws {
+        for app in InstalledApp.all(in: context) where !app.isDiscoveredRemoteApp {
+            let id = app.resignedBundleIdentifier
+            if !installed.contains(id) {
+                if app.isActive { app.isActive = false }
+            } else if expirations[id] != nil && !app.isActive {
+                app.isActive = true
+            }
+        }
+        if context.hasChanges { try context.save() }
+    }
+
+    private static func profiles() async throws -> (expirations: [String: Date], betaIDs: Set<String>, teams: [String: String]) {
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SideStoreProfiles-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let path = try await RemoteDeviceOperations.dumpProfiles(to: temporary.path, mode: .raw)
+        guard !path.isEmpty else {
+            throw RemoteDeviceError.invalidRelayResponse("empty provisioning-profile export path")
+        }
+        let files = try FileManager.default.contentsOfDirectory(
+            at: URL(fileURLWithPath: path), includingPropertiesForKeys: nil
+        )
+        var expirations: [String: Date] = [:]
+        var teams = [String: String]()
+        var betaIDs = Set<String>()
+        for file in files where file.pathExtension.lowercased() == "mobileprovision" {
+            guard let data = try? Data(contentsOf: file),
+                  let profile = try? ALTProvisioningProfile(data: data) else { continue }
+            if profile.entitlements["beta-reports-active"] as? Bool == true {
+                betaIDs.insert(profile.bundleIdentifier)
+                continue
+            }
+            if profile.expirationDate > (expirations[profile.bundleIdentifier] ?? .distantPast) {
+                expirations[profile.bundleIdentifier] = profile.expirationDate
+                teams[profile.bundleIdentifier] = profile.teamIdentifier
+            }
+        }
+        return (expirations, betaIDs.subtracting(expirations.keys), teams)
+    }
+
+}
+
+// BEGIN INVENTORY POLICY
+enum InventoryPolicy {
+    static func owner(profile: String?, stored: String?) -> String? {
+        if let profile, !profile.isEmpty { return profile }
+        return stored
+    }
+
+    enum Section { case active, inactive, other }
+    static func section(active: Bool, owner: String?, selected: String?) -> Section? {
+        if let owner, let selected, owner != selected { return active ? .other : nil }
+        return active ? .active : .inactive
+    }
+
+    static func active(installed: Bool, local: Bool, managedActive: Bool,
+                       hasProfile: Bool, explicitlyInactive: Bool) -> Bool {
+        guard installed else { return false }
+        if hasProfile { return true }
+        return local ? managedActive : !explicitlyInactive
+    }
+}
+// END INVENTORY POLICY

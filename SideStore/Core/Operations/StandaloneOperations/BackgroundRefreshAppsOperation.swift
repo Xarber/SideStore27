@@ -88,15 +88,18 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
             // b) give other processes a chance to respond to requestAppState notification
             try? await Task.sleep(nanoseconds: 1_000_000_000)
 
-            let filteredApps = await dbContext.perform {
-                return self.installedApps.filter { !self.runningApplications.contains($0.bundleIdentifier) }
+            let inventory = try await DeviceAppInventory.read(.local)
+            let filteredApps = try await dbContext.perform {
+                try inventory.reconcileLocal(in: dbContext)
+                return self.installedApps.filter { inventory.isActive($0, local: true) && !$0.isDiscoveredRemoteApp && !self.runningApplications.contains($0.bundleIdentifier) }
             }
 
             if !self.runningApplications.isEmpty {
                 self.verboseLog("[BackgroundRefreshAppsOperation] Skipping refreshing running apps: \(self.runningApplications)")
             }
 
-            let results = try await self.refresh(filteredApps)
+            guard !filteredApps.isEmpty else { throw OperationError.noInstalledApps }
+            let results = try await self.refresh(filteredApps, inventory: inventory)
             self.scheduleFinishedRefreshingNotification(for: .success(results), delay: 0)
             return results
         } catch {
@@ -105,9 +108,11 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
         }
     }
 
-    private func refresh(_ apps: [InstalledApp]) async throws -> [String: Result<InstalledApp, Error>] {
+    private func refresh(_ apps: [InstalledApp], inventory: DeviceAppInventory) async throws -> [String: Result<InstalledApp, Error>] {
         return try await withCheckedThrowingContinuation { continuation in
-            let group = AppManager.shared.refresh(apps, presentingViewController: nil)
+            let group = self.context.dbBackgroundContext.performAndWait {
+                AppManager.shared.refresh(apps, presentingViewController: nil, target: .local, inventory: inventory)
+            }
             group.beginInstallationHandler = { [weak self] (installedApp) in
                 guard let self = self else { return }
                 guard installedApp.bundleIdentifier == StoreApp.altstoreAppID else { return }

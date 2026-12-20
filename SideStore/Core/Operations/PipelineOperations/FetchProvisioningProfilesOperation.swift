@@ -386,7 +386,7 @@ private extension FetchProvisioningProfilesOperation{
                     // Not all characters are allowed in group names, so we replace periods with spaces (like Apple does).
                     let name = "SideStore " + groupIdentifier.replacingOccurrences(of: ".", with: " ")
                     do {
-                        group = try await TaskChainCoalescer.shared.coalesce(key: "add_app_group_\(adjustedGroupIdentifier)") {
+                        group = try await TaskChainCoalescer.shared.coalesce(key: "add_app_group_\(team.identifier)_\(adjustedGroupIdentifier)") {
                             // skip add if already added into shared by other tasks
                             if let existing = self.context.sharedContext.appGroups?.first(where: { $0.groupIdentifier == adjustedGroupIdentifier }) {
                                 return existing

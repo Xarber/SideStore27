@@ -84,7 +84,11 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         // The record belongs to this SideStore installation. Remote expiry and
         // active state are read from the selected device's profiles instead.
         guard updateLocalRecord else { return installedApp }
-        installedApp.update(provisioningProfile: profiles.values.first!)
+        guard let main = profiles[self.context.targetBundleIdentifier] ??
+                profiles.values.first(where: { $0.bundleIdentifier == installedApp.resignedBundleIdentifier }) else {
+            throw OperationError.invalidParameters("Missing main app provisioning profile.")
+        }
+        installedApp.update(provisioningProfile: main)
         
         if let certStatus = self.context.targetCertStatus {
             installedApp.certificateStatus = certStatus

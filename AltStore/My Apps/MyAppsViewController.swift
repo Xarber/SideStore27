@@ -28,6 +28,7 @@ extension MyAppsViewController
         case updates
         case activeApps
         case inactiveApps
+        case otherAccounts
     }
 }
 
@@ -42,6 +43,7 @@ class MyAppsViewController: UICollectionViewController
     private lazy var noUpdatesDataSource = self.makeNoUpdatesDataSource()
     private lazy var updatesDataSource = self.makeUpdatesDataSource()
     private lazy var activeAppsDataSource = self.makeActiveAppsDataSource()
+    private lazy var otherAccountsDataSource = self.makeActiveAppsDataSource()
     private lazy var inactiveAppsDataSource = self.makeInactiveAppsDataSource()
     private lazy var unsupportedUpdates = Set<StoreApp>()
     
@@ -73,6 +75,7 @@ class MyAppsViewController: UICollectionViewController
     private var commandTargetButton: UIBarButtonItem?
     private var commandTargetObservers: [NSObjectProtocol] = []
     private var isManagingSigningAccounts = false
+    private var liveInventory: DeviceAppInventory?
     private var visibleRemoteAppIDs: Set<String>?
     private var visibleLocalAppIDs: Set<String>? = []
     private var remoteProfileExpirations: [String: Date]?
@@ -112,6 +115,7 @@ class MyAppsViewController: UICollectionViewController
         // Allows us to intercept delegate callbacks.
         self.updatesDataSource.fetchedResultsController.delegate = self
         self.activeAppsDataSource.fetchedResultsController.delegate = self
+        self.otherAccountsDataSource.fetchedResultsController.delegate = self
         self.inactiveAppsDataSource.fetchedResultsController.delegate = self
         
         self.collectionView.dataSource = self.dataSource
@@ -129,6 +133,7 @@ class MyAppsViewController: UICollectionViewController
         self.collectionView.register(UpdateCollectionViewCell.nib, forCellWithReuseIdentifier: "UpdateCell")
         self.collectionView.register(UpdatesCollectionHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader, withReuseIdentifier: "UpdatesHeader")
         self.collectionView.register(InstalledAppsCollectionHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader, withReuseIdentifier: "ActiveAppsHeader")
+        self.collectionView.register(InstalledAppsCollectionHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader, withReuseIdentifier: "OtherAccountsHeader")
         self.collectionView.register(InstalledAppsCollectionHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader, withReuseIdentifier: "InactiveAppsHeader")
         
         #if !os(tvOS)
@@ -530,6 +535,11 @@ private extension MyAppsViewController {
             },
             NotificationCenter.default.addObserver(forName: .signingAccountDidChange, object: nil, queue: .main) { [weak self] _ in
                 self?.rebuildCommandTargetMenu()
+                self?.applyInstalledAppScope()
+                Task { @MainActor in
+                    self?.activeTeam = try? await AuthManager.shared.getAuthenticatedTeam()
+                    self?.collectionView.collectionViewLayout.invalidateLayout()
+                }
             }
         ]
         rebuildCommandTargetMenu()
@@ -624,6 +634,7 @@ private extension MyAppsViewController {
         // Keep the original collection view, sections, cells and actions for
         // every target. Never leave the previous device's apps visible while
         // the newly selected device is being queried.
+        liveInventory = nil
         visibleRemoteAppIDs = target.kind == .local ? nil : []
         visibleLocalAppIDs = target.kind == .local ? [] : nil
         remoteProfileExpirations = nil
@@ -637,23 +648,36 @@ private extension MyAppsViewController {
             $0.isEmpty ? NSPredicate(value: false) :
                 NSPredicate(format: "%K IN %@", #keyPath(InstalledApp.resignedBundleIdentifier), Array($0))
         }
-        let activePredicate: NSPredicate = remoteProfileExpirations.map {
-            $0.isEmpty ? NSPredicate(value: false) :
-                NSPredicate(format: "%K IN %@", #keyPath(InstalledApp.resignedBundleIdentifier), Array($0.keys))
-        } ?? NSPredicate(format: "%K == YES", #keyPath(InstalledApp.isActive))
-        let inactivePredicate: NSPredicate = remoteProfileExpirations.map { profiles in
-            let inactive = (visibleRemoteAppIDs ?? []).subtracting(profiles.keys)
-            return inactive.isEmpty ? NSPredicate(value: false) :
-                NSPredicate(format: "%K IN %@", #keyPath(InstalledApp.resignedBundleIdentifier), Array(inactive))
-        } ?? NSPredicate(format: "%K == NO", #keyPath(InstalledApp.isActive))
+        let context = DatabaseManager.shared.viewContext
+        let accountID = DatabaseManager.shared.activeAccount(in: context)?.identifier
+        let local = visibleRemoteAppIDs == nil
+        var active = [String](), inactive = [String](), others = [String]()
+        var owners = [String: String]()
+        for team in Team.all(in: context) { owners[team.identifier] = team.account?.identifier }
+        for app in InstalledApp.all(in: context) {
+            let id = app.resignedBundleIdentifier
+            let team = InventoryPolicy.owner(profile: liveInventory?.teams[id], stored: app.team?.identifier)
+            let owner = team.map { owners[$0] ?? "unknown-team:" + $0 }
+            let isActive = liveInventory?.isActive(app, local: local) == true
+            switch InventoryPolicy.section(active: isActive, owner: owner, selected: accountID) {
+            case .other: others.append(id)
+            case .active: active.append(id)
+            case .inactive: inactive.append(id)
+            case nil: break
+            }
+        }
+        func matches(_ ids: [String]) -> NSPredicate {
+            ids.isEmpty ? NSPredicate(value: false) : NSPredicate(format: "resignedBundleIdentifier IN %@", ids)
+        }
         let updatePredicate: NSPredicate = remoteUpdateAppIDs.map {
             $0.isEmpty ? NSPredicate(value: false) :
                 NSPredicate(format: "%K IN %@", #keyPath(InstalledApp.resignedBundleIdentifier), Array($0))
         } ?? InstalledApp.supportedUpdatesFetchRequest().predicate!
         let requests: [(NSFetchedResultsController<InstalledApp>, NSPredicate?)] = [
-            (updatesDataSource.fetchedResultsController, updatePredicate),
-            (activeAppsDataSource.fetchedResultsController, activePredicate),
-            (inactiveAppsDataSource.fetchedResultsController, inactivePredicate)
+            (updatesDataSource.fetchedResultsController, NSCompoundPredicate(andPredicateWithSubpredicates: [updatePredicate, matches(active)])),
+            (activeAppsDataSource.fetchedResultsController, matches(active)),
+            (otherAccountsDataSource.fetchedResultsController, matches(others)),
+            (inactiveAppsDataSource.fetchedResultsController, matches(inactive))
         ]
         for (controller, base) in requests {
             let predicates = [base, targetPredicate].compactMap { $0 }
@@ -669,49 +693,23 @@ private extension MyAppsViewController {
         installedAppsReloadTask = Task { [weak self] in
             defer { completion?() }
             do {
-                let apps = try await DeviceOperationSession.run(target: target) {
-                    if target.kind != .local {
-                        RemoteAppBackups.remember(udid: try await RemoteDeviceOperations.fetchUDID(), target: target)
-                    }
-                    return try await RemoteDeviceOperations.listApps()
-                }
+                let inventory = try await DeviceAppInventory.read(target)
                 guard !Task.isCancelled, let self,
                       CommandTargetManager.shared.selectedTarget.id == target.id else { return }
-                let installedIDs = Set(apps.filter {
-                    $0.isBetaApp != true && $0.signerIdentity?.lowercased() != "apple iphone os application signing"
-                }.map(\.bundleId))
+                let apps = inventory.apps
+                let profiles = inventory.expirations
+                let context = DatabaseManager.shared.viewContext
                 if target.kind == .local {
-                    guard !installedIDs.isEmpty else {
-                        throw RemoteDeviceError.invalidRelayResponse("device returned no installed apps")
-                    }
-                    // A remote install can have a managed record here too.
-                    // Filter the live view instead of deleting that record.
-                    let backedUpInactive = InstalledApp.all(in: DatabaseManager.shared.viewContext).filter { app in
+                    try inventory.reconcileLocal(in: context)
+                    let backups = InstalledApp.all(in: context).filter { app in
                         !app.isActive && !app.isDiscoveredRemoteApp &&
                         FileManager.default.backupDirectoryURL(for: app).map { FileManager.default.fileExists(atPath: $0.path) } == true
                     }.map(\.resignedBundleIdentifier)
-                    self.visibleLocalAppIDs = installedIDs.union(backedUpInactive)
+                    self.visibleLocalAppIDs = inventory.installed.union(backups)
                 } else {
-                    let profileInventory: (expirations: [String: Date], betaIDs: Set<String>)
-                    do {
-                        profileInventory = try await self.loadRemoteProfileExpirations(for: target)
-                    } catch {
-                        guard !Task.isCancelled, !(error is CancellationError) else { return }
-                        ToastView(error: error).show(in: self)
-                        return
-                    }
-                    guard !Task.isCancelled,
-                          CommandTargetManager.shared.selectedTarget.id == target.id else { return }
-                    let profiles = profileInventory.expirations
-                    do {
-                        try self.recordDiscoveredRemoteApps(apps.filter { !profileInventory.betaIDs.contains($0.bundleId) }, profiles: profiles)
-                    } catch {
-                        ToastView(error: error).show(in: self)
-                        return
-                    }
-                    let inactiveIDs = RemoteAppBackups.inactive(target: target)
-                    self.visibleRemoteAppIDs = installedIDs.subtracting(profileInventory.betaIDs).union(inactiveIDs)
-                    self.remoteProfileExpirations = profiles.filter { !inactiveIDs.contains($0.key) }
+                    try self.recordDiscoveredRemoteApps(apps, profiles: profiles)
+                    self.visibleRemoteAppIDs = inventory.installed.union(inventory.inactive)
+                    self.remoteProfileExpirations = profiles
                     let versions = Dictionary(apps.map { ($0.bundleId, $0.version) }, uniquingKeysWith: { first, _ in first })
                     self.remoteUpdateAppIDs = Set(InstalledApp.all(in: DatabaseManager.shared.viewContext)
                         .filter { app in
@@ -720,6 +718,7 @@ private extension MyAppsViewController {
                         }
                         .map(\.resignedBundleIdentifier))
                 }
+                self.liveInventory = inventory
                 self.applyInstalledAppScope()
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError), let self else { return }
@@ -789,36 +788,6 @@ private extension MyAppsViewController {
         present(alert, animated: true)
     }
 
-    private func loadRemoteProfileExpirations(for target: CommandTarget) async throws -> (expirations: [String: Date], betaIDs: Set<String>) {
-        let temporary = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SideStoreProfiles-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let path = try await DeviceOperationSession.run(target: target) {
-            try await RemoteDeviceOperations.dumpProfiles(to: temporary.path, mode: .raw)
-        }
-        guard !path.isEmpty else {
-            throw RemoteDeviceError.invalidRelayResponse("empty provisioning-profile export path")
-        }
-        let files = try FileManager.default.contentsOfDirectory(
-            at: URL(fileURLWithPath: path), includingPropertiesForKeys: nil
-        )
-        var expirations: [String: Date] = [:]
-        var betaIDs = Set<String>()
-        for file in files where file.pathExtension.lowercased() == "mobileprovision" {
-            guard let data = try? Data(contentsOf: file),
-                  let profile = try? ALTProvisioningProfile(data: data) else { continue }
-            if profile.entitlements["beta-reports-active"] as? Bool == true {
-                betaIDs.insert(profile.bundleIdentifier)
-                continue
-            }
-            if profile.expirationDate > (expirations[profile.bundleIdentifier] ?? .distantPast) {
-                expirations[profile.bundleIdentifier] = profile.expirationDate
-            }
-        }
-        return (expirations, betaIDs)
-    }
-
     private func hasRemoteUpdate(_ installedApp: InstalledApp, installedVersion: String) -> Bool {
         guard let storeApp = installedApp.storeApp,
               let latest = storeApp.latestSupportedVersion,
@@ -842,8 +811,6 @@ private extension MyAppsViewController {
             }
             let target = await CommandTargetManager.shared.snapshot()
             await AccountCredentialStore.shared.captureActiveAccount()
-            let previousAccountID = await AccountCredentialStore.shared.availableAccounts()
-                .first(where: { $0.isActive })?.identifier
             do {
                 let result = try await AuthManager.shared.signIn(
                     presentingViewController: self,
@@ -857,14 +824,8 @@ private extension MyAppsViewController {
                 collectionView.reloadData()
                 rebuildCommandTargetMenu()
             } catch is CancellationError {
-                if let previousAccountID {
-                    try? await AccountCredentialStore.shared.activate(identifier: previousAccountID)
-                }
                 return
             } catch {
-                if let previousAccountID {
-                    try? await AccountCredentialStore.shared.activate(identifier: previousAccountID)
-                }
                 let alert = UIAlertController(
                     title: NSLocalizedString("Unable to Add Apple ID", comment: ""),
                     message: error.localizedDescription,
@@ -882,7 +843,7 @@ private extension MyAppsViewController
 {
     func makeDataSource() -> CompositeCollectionViewPrefetchingDataSource<InstalledApp, UIImage>
     {
-        let dataSource = CompositeCollectionViewPrefetchingDataSource<InstalledApp, UIImage>(dataSources: [self.noUpdatesDataSource, self.updatesDataSource, self.activeAppsDataSource, self.inactiveAppsDataSource])
+        let dataSource = CompositeCollectionViewPrefetchingDataSource<InstalledApp, UIImage>(dataSources: [self.noUpdatesDataSource, self.updatesDataSource, self.activeAppsDataSource, self.inactiveAppsDataSource, self.otherAccountsDataSource])
         dataSource.proxy = self
         return dataSource
     }
@@ -1216,6 +1177,9 @@ private extension MyAppsViewController
     /// Coming back from the background or a window resize can leave cells configured with margins from a transient layout.
     @objc func handleDidBecomeActive()
     {
+        if viewIfLoaded?.window != nil && !AppManager.shared.isActivelyManagingAnyApp {
+            reloadInstalledApps()
+        }
         self.view.setNeedsLayout()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.view.setNeedsLayout() }
     }
@@ -1346,14 +1310,16 @@ private extension MyAppsViewController
         }
     }
     
-    func refresh(_ installedApps: [InstalledApp], completionHandler: @escaping ([String : Result<InstalledApp, Error>]) -> Void)
+    func refresh(_ installedApps: [InstalledApp], inventory: DeviceAppInventory? = nil, completionHandler: @escaping ([String : Result<InstalledApp, Error>]) -> Void)
     {
         installedApps.forEach { successfulOperations.removeValue(forKey: $0.bundleIdentifier) }
-        let group = AppManager.shared.refresh(installedApps, presentingViewController: self, group: self.isRefreshingAllApps ? self.refreshGroup : nil)
+        let group = AppManager.shared.refresh(installedApps, presentingViewController: self, group: nil, target: CommandTargetManager.shared.selectedTarget, inventory: inventory)
         group.completionHandler = { (results) in
             DispatchQueue.main.async {
-                for (bundleID, result) in results {
-                    if case .success = result { self.showOperationSuccess(for: bundleID) }
+                for (key, result) in results {
+                    if case .success = result {
+                        self.showOperationSuccess(for: String(key.prefix { $0 != "|" }))
+                    }
                 }
                 let failures = results.compactMapValues { (result) -> Error? in
                     switch result
@@ -1393,7 +1359,7 @@ private extension MyAppsViewController
             }
             
             self.refreshGroup = nil
-            if self.visibleRemoteAppIDs != nil { self.reloadInstalledApps() }
+            self.reloadInstalledApps()
             completionHandler(results)
         }
         
@@ -1508,22 +1474,37 @@ private extension MyAppsViewController
         Task { @MainActor in
             let installedApps: [InstalledApp]
             var appsNeedingPackage = 0
-            if let remoteIDs = self.visibleRemoteAppIDs {
-                let activeIDs = Set(self.remoteProfileExpirations?.keys.map { $0 } ?? [])
-                let remoteApps = InstalledApp.all(in: DatabaseManager.shared.viewContext)
-                    .filter { remoteIDs.contains($0.resignedBundleIdentifier) && activeIDs.contains($0.resignedBundleIdentifier) }
-                appsNeedingPackage = remoteApps.filter(\.isDiscoveredRemoteApp).count
-                installedApps = remoteApps
-                    .filter { !$0.isDiscoveredRemoteApp && remoteIDs.contains($0.resignedBundleIdentifier)
-                        && activeIDs.contains($0.resignedBundleIdentifier) }
-                    .sorted { $0.bundleIdentifier == StoreApp.altstoreAppID ? false :
-                              $1.bundleIdentifier == StoreApp.altstoreAppID ? true :
-                              (self.remoteProfileExpirations?[$0.resignedBundleIdentifier] ?? $0.expirationDate)
-                                < (self.remoteProfileExpirations?[$1.resignedBundleIdentifier] ?? $1.expirationDate) }
-            } else {
-                installedApps = InstalledApp.fetchAppsForRefreshingAll(in: DatabaseManager.shared.viewContext)
-                    .filter { self.visibleLocalAppIDs?.contains($0.resignedBundleIdentifier) ?? true }
+            guard !isRefreshingAllApps else { return }
+            let target = CommandTargetManager.shared.selectedTarget
+            let inventory: DeviceAppInventory
+            do {
+                inventory = try await DeviceAppInventory.read(target)
+                guard target.id == CommandTargetManager.shared.selectedTarget.id, !isRefreshingAllApps else { return }
+                if target.kind == .local { try inventory.reconcileLocal(in: DatabaseManager.shared.viewContext) }
+            } catch {
+                ToastView(error: error).show(in: self)
+                return
             }
+            let candidates = InstalledApp.all(in: DatabaseManager.shared.viewContext).filter {
+                inventory.isActive($0, local: target.kind == .local) &&
+                    ($0.storeApp?.isPledgeRequired != true || $0.storeApp?.isPledged == true)
+            }
+            appsNeedingPackage = candidates.filter(\.isDiscoveredRemoteApp).count
+            installedApps = candidates.filter { !$0.isDiscoveredRemoteApp }.sorted {
+                if $0.bundleIdentifier == StoreApp.altstoreAppID { return false }
+                if $1.bundleIdentifier == StoreApp.altstoreAppID { return true }
+                return (inventory.expirations[$0.resignedBundleIdentifier] ?? $0.expirationDate)
+                    < (inventory.expirations[$1.resignedBundleIdentifier] ?? $1.expirationDate)
+            }
+            let previousIDs = liveInventory?.installed ?? []
+            liveInventory = inventory
+            if target.kind == .local {
+                visibleLocalAppIDs = inventory.installed.union((visibleLocalAppIDs ?? []).subtracting(previousIDs))
+            } else {
+                visibleRemoteAppIDs = inventory.installed.union(inventory.inactive)
+                remoteProfileExpirations = inventory.expirations
+            }
+            applyInstalledAppScope()
             guard !installedApps.isEmpty else {
                 if appsNeedingPackage > 0 {
                     let alert = UIAlertController(
@@ -1565,7 +1546,7 @@ private extension MyAppsViewController
             }
             self.reconfigureVisibleCells()
             
-            self.refresh(installedApps) { (result) in
+            self.refresh(installedApps, inventory: inventory) { (result) in
                 DispatchQueue.main.async {
                     self.isRefreshingAllApps = false
                     if !result.isEmpty && result.values.allSatisfy({ if case .success = $0 { return true }; return false }) {
@@ -1791,7 +1772,7 @@ private extension MyAppsViewController
             guard let section = Section(rawValue: indexPath.section) else { continue }
             switch section
             {
-            case .activeApps, .inactiveApps:
+            case .activeApps, .inactiveApps, .otherAccounts:
                 self.updateCell(at: indexPath)
             default:
                 break
@@ -2100,7 +2081,7 @@ private extension MyAppsViewController
                     try? app.managedObjectContext?.save()
                     
                     debugLog("Finished deactivating app: \(app.bundleIdentifier)")
-                    if self.visibleRemoteAppIDs != nil { self.reloadInstalledApps() }
+                    self.reloadInstalledApps()
                 }
                 catch is CancellationError
                 {
@@ -2766,6 +2747,13 @@ extension MyAppsViewController
             
             return headerView
             
+        case .otherAccounts where kind == UICollectionView.elementKindSectionHeader:
+            let header = collectionView.dequeueReusableSupplementaryView(ofKind: kind, withReuseIdentifier: "OtherAccountsHeader", for: indexPath) as! InstalledAppsCollectionHeaderView
+            header.applyHorizontalMargins(from: self.view)
+            header.textLabel.text = NSLocalizedString("Other accounts", comment: "Active apps signed by other Apple IDs")
+            header.button.isHidden = true
+            return header
+
         case .inactiveApps where kind == UICollectionView.elementKindSectionHeader:
             let headerView = collectionView.dequeueReusableSupplementaryView(ofKind: UICollectionView.elementKindSectionHeader, withReuseIdentifier: "InactiveAppsHeader", for: indexPath) as! InstalledAppsCollectionHeaderView
             
@@ -2782,7 +2770,7 @@ extension MyAppsViewController
             
             return headerView
             
-        case .activeApps, .inactiveApps:
+        case .activeApps, .inactiveApps, .otherAccounts:
             let footerView = collectionView.dequeueReusableSupplementaryView(ofKind: UICollectionView.elementKindSectionFooter, withReuseIdentifier: "InstalledAppsFooter", for: indexPath) as! InstalledAppsCollectionFooterView
             footerView.applyHorizontalMargins(from: self.view)
             footerView.applyCenterOffset(from: self.view)
@@ -2834,9 +2822,7 @@ extension MyAppsViewController
 {
     private func contextMenu(for installedApp: InstalledApp) -> UIMenu
     {
-        let isActiveOnTarget = remoteProfileExpirations.map {
-            $0[installedApp.resignedBundleIdentifier] != nil
-        } ?? installedApp.isActive
+        let isActiveOnTarget = liveInventory?.isActive(installedApp, local: visibleRemoteAppIDs == nil) ?? installedApp.isActive
         if installedApp.isDiscoveredRemoteApp {
             let packageAction = UIAction(title: "Import IPA or Source", image: UIImage(systemName: "square.and.arrow.down")) { [weak self] _ in
                 self?.offerPackageForDiscoveredApp(installedApp)
@@ -3185,7 +3171,7 @@ extension MyAppsViewController
         switch section
         {
         case .updates, .noUpdates: return nil
-        case .activeApps, .inactiveApps:
+        case .activeApps, .inactiveApps, .otherAccounts:
             let installedApp = self.dataSource.item(at: indexPath)
             guard !AppManager.shared.isActivelyManagingApp(withBundleID: installedApp.bundleIdentifier) else { return nil }
             
@@ -3249,7 +3235,7 @@ extension MyAppsViewController: UICollectionViewDelegateFlowLayout
             self.cachedUpdateSizes[cacheKey] = size
             return size
             
-        case .activeApps, .inactiveApps:
+        case .activeApps, .inactiveApps, .otherAccounts:
             return CGSize(width: collectionView.availableItemWidth, height: 88)
         }
     }
@@ -3267,6 +3253,7 @@ extension MyAppsViewController: UICollectionViewDelegateFlowLayout
         case .activeApps: return CGSize(width: collectionView.bounds.width, height: 29)
         case .inactiveApps where self.inactiveAppsDataSource.itemCount == 0: return .zero
         case .inactiveApps: return CGSize(width: collectionView.bounds.width, height: 29)
+        case .otherAccounts: return otherAccountsDataSource.itemCount == 0 ? .zero : CGSize(width: collectionView.bounds.width, height: 29)
         }
     }
     
@@ -3296,6 +3283,8 @@ extension MyAppsViewController: UICollectionViewDelegateFlowLayout
         case .noUpdates: return .zero
         case .updates: return .zero
             
+        case .otherAccounts: return otherAccountsDataSource.itemCount == 0 ? .zero : appIDsFooterSize()
+        case .activeApps where otherAccountsDataSource.itemCount > 0, .inactiveApps where otherAccountsDataSource.itemCount > 0: return .zero
         case .activeApps where self.inactiveAppsDataSource.itemCount == 0: return appIDsFooterSize()
         case .activeApps: return .zero
             
@@ -3395,7 +3384,7 @@ extension MyAppsViewController: UICollectionViewDropDelegate
         
         let point = session.location(in: collectionView)
         
-        if installedApp.isActive
+        if liveInventory?.isActive(installedApp, local: visibleRemoteAppIDs == nil) ?? installedApp.isActive
         {
             // Deactivating
             
@@ -3464,7 +3453,7 @@ extension MyAppsViewController: UICollectionViewDropDelegate
         guard let installedApp = coordinator.session.items.first?.localObject as? InstalledApp else { return }
         guard let destinationIndexPath = coordinator.destinationIndexPath else { return }
         
-        if installedApp.isActive
+        if liveInventory?.isActive(installedApp, local: visibleRemoteAppIDs == nil) ?? installedApp.isActive
         {
             guard destinationIndexPath.section == Section.inactiveApps.rawValue else { return }
             self.deactivate(installedApp)
@@ -3611,6 +3600,7 @@ extension MyAppsViewController: NSFetchedResultsControllerDelegate
         {
         case self.updatesDataSource.fetchedResultsController: return self.updatesDataSource
         case self.activeAppsDataSource.fetchedResultsController: return self.activeAppsDataSource
+        case self.otherAccountsDataSource.fetchedResultsController: return self.otherAccountsDataSource
         case self.inactiveAppsDataSource.fetchedResultsController: return self.inactiveAppsDataSource
         default: return nil
         }

@@ -109,6 +109,71 @@ final class PipelineRunner: Sendable
         }
     }
 
+    // Keep progress, cancellation and completion in one user-visible group.
+    // Portal caches and cellular injection batches belong to a single team.
+    func refresh(_ ids: [NSManagedObjectID], target: CommandTarget, inventory: DeviceAppInventory?,
+                 handler: PipelineExecutionHandler, group: RefreshGroup) async throws {
+        try await DeviceOperationScope.$scopedTarget.withValue(target) {
+            let live: DeviceAppInventory
+            if let inventory { live = inventory }
+            else { live = try await DeviceAppInventory.read(target) }
+            try Task.checkCancellation()
+            await AccountCredentialStore.shared.captureActiveAccount()
+            let batches = await group.dbContext.perform {
+                let context = group.dbContext
+                var batches = [String: [InstalledApp]]()
+                var seen = Set<String>()
+                for id in ids {
+                    guard let app = (try? context.existingObject(with: id)) as? InstalledApp,
+                          !app.isDiscoveredRemoteApp, live.isActive(app, local: target.kind == .local),
+                          seen.insert(app.resignedBundleIdentifier).inserted else { continue }
+                    // Older SideStore rows sometimes lack a team relationship.
+                    let team = InventoryPolicy.owner(profile: live.teams[app.resignedBundleIdentifier],
+                                                     stored: app.team?.identifier) ?? ""
+                    batches[team, default: []].append(app)
+                }
+                return batches
+            }
+            guard !batches.isEmpty else { throw OperationError.noInstalledApps }
+            let order = await group.dbContext.perform {
+                batches.keys.sorted { lhs, rhs in
+                    let a = batches[lhs]?.contains { $0.bundleIdentifier == StoreApp.altstoreAppID } == true
+                    let b = batches[rhs]?.contains { $0.bundleIdentifier == StoreApp.altstoreAppID } == true
+                    return a == b ? lhs < rhs : !a
+                }
+            }
+            group.progress.totalUnitCount = Int64(batches.values.reduce(0) { $0 + $1.count }) * 100
+            for key in order {
+                try Task.checkCancellation()
+                guard let members = batches[key] else { continue }
+                // Two accounts may have signed the same original bundle ID.
+                // Keep the first key for existing callers and preserve both outcomes.
+                func record(_ result: Result<InstalledApp, Error>, bundle: String) {
+                    let resultKey = group.results[bundle] == nil ? bundle : "\(bundle)|\(key)"
+                    group.set(result, forAppWithBundleIdentifier: resultKey)
+                }
+                let child = RefreshGroup(dbContext: group.dbContext)
+                child.beginInstallationHandler = group.beginInstallationHandler
+                group.progress.addChild(child.progress, withPendingUnitCount: Int64(members.count * 100))
+                do {
+                    let identity = try await AccountCredentialStore.shared.identity(for: key)
+                    try await RefreshIdentity.$current.withValue(identity) {
+                        _ = try await self.performInTargetSession(members.map { .refresh($0) },
+                                                                 handler: handler, group: child)
+                    }
+                    for (bundle, result) in child.results {
+                        record(result, bundle: bundle)
+                    }
+                } catch {
+                    let bundles = await group.dbContext.perform { members.map(\.bundleIdentifier) }
+                    for bundle in bundles { record(.failure(error), bundle: bundle) }
+                }
+                child.progress.completedUnitCount = child.progress.totalUnitCount
+            }
+            await MainActor.run { group.completionHandler?(group.results) }
+        }
+    }
+
     private func performInTargetSession(_ operations: [AppOperation],
                  handler: PipelineExecutionHandler,
                  group: RefreshGroup) async throws -> RefreshGroup
@@ -229,14 +294,22 @@ final class PipelineRunner: Sendable
         group.isCellularRefreshGroup = isCellularRefreshGroup
         debugLog("[PipelineRunner] Configured pipeline for \(operationsCount) operation(s): isCellularRefreshGroup = \(isCellularRefreshGroup) (isCellularMode = \(CellularRefreshManager.shared.isCellularMode))")
 
-        // run the operation pipeline
+        let last = operations.filter { operation in
+            if case .refresh = operation { return operation.bundleIdentifier == StoreApp.altstoreAppID }
+            return false
+        }
         try await withThrowingTaskGroup(of: Void.self) { taskGroup in
-            for operation in operations {
+            for operation in operations where last.isEmpty || operation.bundleIdentifier != StoreApp.altstoreAppID {
                 taskGroup.addTask {
                     try await self.performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount)
                 }
             }
             while let _ = try await taskGroup.next() {}
+        }
+
+        for operation in last {
+            try Task.checkCancellation()
+            try await performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount)
         }
 
         // Run standalone batch profile injection if cellular refresh group with at least 2 operations
