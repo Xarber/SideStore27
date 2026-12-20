@@ -88,8 +88,16 @@ public class Keychain
     @KeychainItem(key: "adiPb")
     public var adiPb: String?
 
-    @KeychainItem(key: "deviceUDID")
-    public var deviceUDID: String?
+    // A synchronized UDID can cause two phones on the same Apple ID to
+    // treat one another as self. Relearn this value at local boot.
+    private let localIdentity = KeychainAccess.Keychain(service: Bundle.Info.appbundleIdentifier + ".device")
+        .accessibility(.afterFirstUnlockThisDeviceOnly)
+        .synchronizable(false)
+
+    public var deviceUDID: String? {
+        get { try? localIdentity.getString("deviceUDID") }
+        set { localIdentity["deviceUDID"] = newValue }
+    }
 
     // MARK: - Dynamic Imported Certificates Storage
 
@@ -177,6 +185,7 @@ public class Keychain
     public func clearAll()
     {
         debugLog("[Keychain] Clearing all Keychain items related to this instance...")
+        try? self.localIdentity.removeAll()
         try? self.keychain.removeAll()
         debugLog("[Keychain] All Keychain items cleared.")
     }

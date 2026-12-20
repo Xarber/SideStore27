@@ -408,6 +408,11 @@ final class WirelessPairViewModel: ObservableObject {
                 debugLog("[WirelessPairViewModel] startDiscovery() Task was cancelled during endpoint resolution")
                 return
             }
+            let local = LocalDeviceRoutes()
+            finalTargets.removeAll {
+                local.contains(host: $0.ipv4, identifiers: [$0.uuid, $0.service.name]) ||
+                local.contains(host: $0.ipv6, identifiers: [])
+            }
             let grouped = Dictionary(grouping: finalTargets) { target in
                 let identifier = target.uuid ?? target.name
                 return identifier.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)

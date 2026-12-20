@@ -8,12 +8,61 @@
 //
 
 import Combine
+import Darwin
 import Foundation
 import Minimuxer
 import MinimuxerCommon
 import Network
 import SideSign
 import UIKit
+
+// Pairing advertisements can rotate identifiers. Match our own interfaces
+// before deduplication and remember their service aliases for relay echoes.
+struct LocalDeviceRoutes {
+    private var addresses: Set<String> = ["127.0.0.1", "::1", "localhost"]
+    private var identifiers = Set<String>()
+
+    init() {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&list) == 0, let head = list {
+            defer { freeifaddrs(head) }
+            for entry in sequence(first: head, next: { $0.pointee.ifa_next }) {
+                guard let address = entry.pointee.ifa_addr,
+                      [AF_INET, AF_INET6].contains(Int32(address.pointee.sa_family)) else { continue }
+                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(address, socklen_t(address.pointee.sa_len), &buffer,
+                               socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    addresses.insert(Self.host(String(cString: buffer)))
+                }
+            }
+        }
+        let files = PairingFileManager.shared
+        if let file = files.fetchPairingFile(for: .rppairing),
+           let rp = try? files.parse(content: file, preferred: .rppairing) as? RPPairingFile {
+            remember([rp.identifier])
+        }
+        if let file = files.fetchPairingFile(for: .lockdown),
+           let lockdown = try? files.parse(content: file, preferred: .lockdown) as? LockdownPairingFile {
+            remember([lockdown.udid])
+        }
+        remember([Keychain.shared.deviceUDID])
+    }
+
+    private static func host(_ value: String) -> String {
+        String(value.lowercased().split(separator: "%").first ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    }
+
+    mutating func remember(_ values: [String?]) {
+        identifiers.formUnion(values.compactMap { $0 }.map { $0.lowercased() }.filter { !$0.isEmpty })
+    }
+
+    func contains(host: String?, identifiers values: [String?]) -> Bool {
+        if let host, addresses.contains(Self.host(host)) { return true }
+        return values.compactMap { $0 }.contains { value in
+            value.lowercased().split(separator: "|").contains { identifiers.contains(String($0)) }
+        }
+    }
+}
 
 private struct ResolvedNearbyService: Equatable {
     let id: String
@@ -199,6 +248,7 @@ final class CommandTargetManager: ObservableObject {
     }
 
     private var cancellables = Set<AnyCancellable>()
+    private var localServices = Set<String>()
     private var resolutionTasks: [String: Task<Void, Never>] = [:]
     private lazy var nearbyBrowser: NearbyTargetBrowser = {
         let browser = NearbyTargetBrowser()
@@ -244,11 +294,17 @@ final class CommandTargetManager: ObservableObject {
 
     private func updateNearbyTargets(fromResolvedServices services: [ResolvedNearbyService]) {
         let pairings = PairingFileManager.shared.remotePairingFiles().filter { $0.mode == .rppairing }
-        let targets = services.map { service -> CommandTarget in
+        let local = LocalDeviceRoutes()
+        let oldServices = localServices
+        let targets = services.compactMap { service -> CommandTarget? in
             let identifiers = [service.txt["identifier"], service.txt["uuid"], service.txt["deviceid"], service.txt["udid"]]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             let serviceIdentifier = identifiers.first ?? service.name
+            if local.contains(host: service.host, identifiers: identifiers + [service.name]) {
+                localServices.formUnion(identifiers + [service.name, service.id])
+                return nil
+            }
             let advertisedName = Self.displayName(
                 txt: service.txt,
                 hostname: service.hostname,
@@ -262,6 +318,7 @@ final class CommandTargetManager: ObservableObject {
             }) ?? pairings.first(where: {
                 Self.normalizedDeviceName($0.displayName) == normalizedName
             })
+            guard !local.contains(host: nil, identifiers: [pairing?.deviceIdentifier]) else { return nil }
             let displayName = pairing?.displayName ?? advertisedName
             let model = service.txt["model"] ?? service.txt["modelidentifier"]
                 ?? service.txt["deviceclass"] ?? pairing?.modelIdentifier
@@ -289,7 +346,7 @@ final class CommandTargetManager: ObservableObject {
         if let refreshed = targets.first(where: { Self.sameDevice($0, selectedTarget) }), refreshed != selectedTarget {
             select(refreshed)
         }
-        if oldTargets != targets {
+        if oldTargets != nearbyTargets || oldServices != localServices {
             NotificationCenter.default.post(name: .commandTargetsDidChange, object: nil)
             updateRelayTargets(from: StikServerDeviceConnection.shared.devices)
             reconcileSelectedTarget()
@@ -366,6 +423,7 @@ final class CommandTargetManager: ObservableObject {
                     port: resolved.port,
                     pairingFilePath: pairing?.url.path
                 )
+                guard !LocalDeviceRoutes().contains(host: target.host, identifiers: [target.pairingIdentifier, serviceIdentifier]) else { return }
                 if let index = self.nearbyTargets.firstIndex(where: { Self.deduplicated([$0, target]).count == 1 }) {
                     guard self.nearbyTargets[index] != target else { return }
                     self.nearbyTargets[index] = target
@@ -394,7 +452,14 @@ final class CommandTargetManager: ObservableObject {
         })
         let pairedNearbyTargets = nearbyTargets.filter { $0.pairingFileURL != nil }
         var bestRoutes: [String: StikServerDevice] = [:]
+        var local = LocalDeviceRoutes()
+        local.remember(Array(localServices))
         for device in devices {
+            if local.contains(host: device.host, identifiers: [device.id, device.serviceIdentifier, device.pairingIdentifier])
+                || device.addresses?.contains(where: { local.contains(host: $0, identifiers: []) }) == true {
+                local.remember([device.id, device.serviceIdentifier, device.pairingIdentifier])
+                continue
+            }
             guard device.relayOriginID != SideStoreRelayAgentManager.shared.originID else { continue }
             let routeKey = device.pairingIdentifier?.lowercased() ?? device.id
             let identities = [device.id, device.pairingIdentifier, device.serviceIdentifier].compactMap { $0?.lowercased() }
@@ -432,6 +497,9 @@ final class CommandTargetManager: ObservableObject {
                 relayCapabilities: Set(device.capabilities ?? [])
             )
         })
+        if selectedTarget.kind != .local && local.contains(host: selectedTarget.host, identifiers: [
+            selectedTarget.pairingIdentifier, selectedTarget.advertisedServiceIdentifier, selectedTarget.relayDeviceID
+        ]) { select(.local) }
         if let refreshed = relayTargets.first(where: { $0.id == selectedTarget.id }), refreshed != selectedTarget {
             select(refreshed)
         }
@@ -955,6 +1023,9 @@ private actor DeviceSessionCoordinator {
                     throw lastError ?? RemoteDeviceError.missingPairingFile
                 }
                 let deviceIdentifier = try? await minimuxer.core.fetchUDID()
+                if let deviceIdentifier, deviceIdentifier.caseInsensitiveCompare(Keychain.shared.deviceUDID ?? "") == .orderedSame {
+                    throw OperationError.invalidParameters("Use This Device for the local device.")
+                }
                 var identifiedTarget = target
                 if let deviceName = try? await minimuxer.gateway.getLockdownValue(key: "DeviceName"),
                    !deviceName.isEmpty,
@@ -990,6 +1061,8 @@ private actor DeviceSessionCoordinator {
 }
 
 struct StikServerDevice: Decodable, Equatable, Identifiable, Sendable {
+    let host: String?
+    let addresses: [String]?
     let id: String
     let name: String
     let kind: String?
