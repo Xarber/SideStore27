@@ -18,6 +18,7 @@
   "features": {
     "accountRefresh": "Implemented",
     "remoteInventory": "Implemented",
+    "remotePackageReuse": "Implemented",
     "onboarding": "Implemented",
     "ideasUI": "Pending"
   },

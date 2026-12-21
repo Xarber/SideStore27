@@ -60,7 +60,9 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
                 guard let installedApp = self.context.installedApp else {
                     throw OperationError.invalidParameters("VerifyCertificateOperation: installedApp is missing in context.")
                 }
-                guard let lastSigningCert = CertificateManager.shared.getSigningCertificate(for: installedApp) else {
+                guard let lastSigningCert = CertificateManager.shared.getSigningCertificate(
+                    for: installedApp, localTarget: DeviceOperationScope.target.kind == .local
+                ) else {
                     throw OperationError.invalidParameters("Could not locate signing certificate for '\(appName)'.")
                 }
                 
@@ -138,9 +140,10 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
     }
     
     private func persistStateIfChanged(bundleID: String, status: CertificateStatus, initialStatus: CertificateStatus) async {
-        guard status != initialStatus else { return }
+        // An original bundle ID can also belong to a different local signing team.
+        guard DeviceOperationScope.target.kind == .local, status != initialStatus else { return }
         
-        if let installedApp = self.context.installedApp {
+        if let installedApp = self.context.installedApp, !installedApp.isDiscoveredRemoteApp {
             installedApp.certificateStatus = status
         }
         
@@ -151,7 +154,7 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
                 return
             }
             
-            if installedApp.certificateStatus != status {
+            if !installedApp.isDiscoveredRemoteApp && installedApp.certificateStatus != status {
                 self.debugLog("[VerifyCertificateOperation] State changed in database context for \(installedApp.name). New Status: \(status)")
                 installedApp.certificateStatus = status
                 do {

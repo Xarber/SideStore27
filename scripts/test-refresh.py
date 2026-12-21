@@ -104,3 +104,81 @@ with tempfile.TemporaryDirectory() as tmp:
     path.write_text('\n'.join([fixtures, config, policy, identity, routes, checks]))
     subprocess.run(['swiftc', '-parse-as-library', str(path), '-o', tmp + '/checks'], check=True)
     subprocess.run([tmp + '/checks'], check=True)
+
+# Exercise the install handoff and real payload pruning in a disposable directory.
+ops = 'SideStore/Core/Operations/PipelineOperations/'
+installer = ops + 'InstallAppOperation.swift'
+model = 'AltStore/Core/Model/InstalledApp.swift'
+source = (root / installer).read_text()
+assert source.index('try await installIPA(bundleID)') < source.index('if !isInstallingOnThisDevice && installedApp.isDiscoveredRemoteApp')
+handoff = part(installer, 'if !isInstallingOnThisDevice && installedApp.isDiscoveredRemoteApp', '// Once the device confirms')
+attach = part(installer, 'guard let appBundleFingerprint = context.appBundleFingerprint', 'let teamPredicate')
+cache = part(ops + 'CacheAppOperation.swift', 'static func pruneUnusedCaches', '\n}')
+urls = part(model, 'class func payloadDirectoryURL', 'class func installedAppUTI')
+lookup = part(model, 'var directoryURL: URL {\n        return InstalledApp.', 'var refreshedIPAURL')
+status = part(model, 'public var isDiscoveredRemoteApp', '/* Transient */')
+test = """
+import Foundation
+enum OperationError: Error { case invalidParameters(String) }
+enum CertificateStatus { case valid(isCrossSigned: Bool), expired, revoked }
+enum SideStore { static func debugLog(_ message: String) {} }
+final class InstalledApp {
+    static let appsDirectoryURL = URL(fileURLWithPath: CommandLine.arguments[1])
+    var certificateStatusRaw: String? = "remoteDiscovered"
+    var bundleIdentifier = "example.team"
+    var resignedBundleIdentifier = "example.team"
+    var appBundleFingerprint: String?
+    var customBundleIdentifier: String?
+    var useMainProfile = false
+    var isActive = false
+    var appExtensions = [String]()
+    func update(resignedAppBundle: BundleInfo, certificateSerialNumber: String?, storeBuildVersion: String?) {}
+""" + status + urls + lookup + cache + """
+}
+struct BundleInfo { let bundleIdentifier: String }
+struct Certificate { let serialNumber: String }
+final class Fixture {
+    var context: Fixture { self }
+    var bundleIdentifier = "example"
+    var appBundleFingerprint: String? = "cached"
+    var overrideSigningCertificate: Certificate?
+    var targetCertStatus: CertificateStatus?
+    var customBundleIdentifier: String?
+    var useMainProfile = false
+    func attachPackage(to installedApp: InstalledApp, in db: Int, resignedAppBundle: BundleInfo,
+                       storeBuildVersion: String?, authTeam: Int) throws {
+""" + attach + """
+    }
+    func fetchOrCreateExtensions(for app: BundleInfo, installedApp: InstalledApp, in db: Int) throws -> [String] { ["widget"] }
+    func confirm(_ installedApp: InstalledApp, _ signedID: String) throws {
+        let isInstallingOnThisDevice = false, backgroundContext = 1, authTeam = 2
+        let storeBuildVersion: String? = nil
+        let resignedAppBundle = BundleInfo(bundleIdentifier: signedID)
+""" + handoff + """
+    }
+}
+let app = InstalledApp(), fixture = Fixture()
+do { try fixture.confirm(app, "example.other"); fatalError() } catch {}
+fixture.appBundleFingerprint = nil
+do { try fixture.confirm(app, "example.team"); fatalError() } catch {}
+precondition(app.isDiscoveredRemoteApp && app.appBundleFingerprint == nil)
+fixture.appBundleFingerprint = "cached"
+for signature in ["cached", "unused"] {
+    try FileManager.default.createDirectory(at: InstalledApp.payloadURL(forSignature: signature), withIntermediateDirectories: true)
+}
+try fixture.confirm(app, "example.team")
+precondition(!app.isDiscoveredRemoteApp && !app.isActive && app.bundleIdentifier == "example")
+precondition(app.appExtensions == ["widget"] && app.resignedBundleIdentifier == "example.team")
+fixture.appBundleFingerprint = "other"
+app.isActive = true
+try fixture.confirm(app, "example.team")
+precondition(app.isActive && app.appBundleFingerprint == "cached")
+InstalledApp.pruneUnusedCaches(activeSignatures: [app.appBundleFingerprint!], activeBundleIDs: ["example.team"]) { _ in false }
+precondition(app.fileURL.path == InstalledApp.payloadURL(forSignature: "cached").path)
+precondition(!FileManager.default.fileExists(atPath: InstalledApp.payloadURL(forSignature: "unused").path))
+print("PASS remote import, mismatches, missing fingerprint, local isolation and cache retention")
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / 'Cache.swift'
+    path.write_text(test)
+    subprocess.run(['swift', str(path), tmp + '/Apps'], check=True)

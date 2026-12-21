@@ -766,7 +766,7 @@ private extension MyAppsViewController {
     private func offerPackageForDiscoveredApp(_ app: InstalledApp) {
         let alert = UIAlertController(
             title: app.name,
-            message: "This app was found on the selected device, but this SideStore does not have its IPA. Choose its source or import an IPA to sign and install it on that device.",
+            message: "Install this app from its source or import its original IPA once. SideStore keeps a local copy for future refreshes on the selected device.",
             preferredStyle: .alert
         )
         if let sourceApp = StoreApp.first(

@@ -375,14 +375,14 @@ public final class CertificateManager: @unchecked Sendable {
         }
     }
 
-    public func getSigningCertificate(for app: InstalledAppProtocol) -> ALTX509Certificate? {
+    public func getSigningCertificate(for app: InstalledAppProtocol, localTarget: Bool = true) -> ALTX509Certificate? {
         let bundleID = app.bundleIdentifier
         let isSelf = app.resignedBundleIdentifier.isAltStoreAppID || app.bundleIdentifier.isAltStoreAppID
 
         verboseLog("[CertificateManager] getSigningCertificate started for app: \(app.name), isSelf: \(isSelf), bundleID: \(bundleID)")
 
         // STEP 1: Mach-O Binary Check (Only for SideStore itself)
-        if isSelf {
+        if isSelf && localTarget {
             return self.getSigningCertificate(at: Bundle.Info.activeBundleURL)
         }
 

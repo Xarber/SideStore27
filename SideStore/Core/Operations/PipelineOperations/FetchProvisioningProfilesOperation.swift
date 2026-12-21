@@ -144,7 +144,15 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
                                           parentAppBundle: ALTApplication?,
                                           team: ALTTeam) async throws -> ALTProvisioningProfile {
         let parentID: String
-        if let preferredBundleID = await self.getPreferredBundleID(for: targetAppBundle, team: team) {
+        // The live inventory already selected this signed ID and its team.
+        // Reconstructing it with the controller's suffix preference can renew a different app.
+        if DeviceOperationScope.target.kind != .local, let identity = RefreshIdentity.current,
+           let app = self.context.installedApp {
+            guard identity.team.identifier == team.identifier else {
+                throw OperationError.invalidParameters("The remote refresh team changed.")
+            }
+            parentID = await self.context.dbBackgroundContext.perform { app.resignedBundleIdentifier }
+        } else if let preferredBundleID = await self.getPreferredBundleID(for: targetAppBundle, team: team) {
             parentID = preferredBundleID
         } else if self.context.appendTeamID {
             parentID = "\(self.context.targetBundleIdentifier).\(team.identifier)"

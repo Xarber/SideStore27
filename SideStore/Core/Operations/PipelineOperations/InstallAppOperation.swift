@@ -212,7 +212,22 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
         
         // Phase 3: Post-install CoreData write — update refreshedDate
         if !isDifferentSideStore && !isSelfReinstall && !isSideBackup {
-            await backgroundContext.perform {
+            try await backgroundContext.perform {
+                // Discovery creates a row before the first import. Adopt it only
+                // after the selected device confirms installation of that exact ID.
+                if !isInstallingOnThisDevice && installedApp.isDiscoveredRemoteApp {
+                    guard installedApp.resignedBundleIdentifier == resignedAppBundle.bundleIdentifier else {
+                        throw OperationError.invalidParameters("The installed app does not match the discovered app.")
+                    }
+                    let extensions = try self.fetchOrCreateExtensions(
+                        for: resignedAppBundle, installedApp: installedApp, in: backgroundContext
+                    )
+                    try self.attachPackage(to: installedApp, in: backgroundContext,
+                                           resignedAppBundle: resignedAppBundle,
+                                           storeBuildVersion: storeBuildVersion, authTeam: authTeam)
+                    installedApp.appExtensions = extensions
+                    installedApp.isActive = false
+                }
                 // Once the device confirms installation, an earlier slot estimate
                 // must not demote a successfully installed local app.
                 if isInstallingOnThisDevice { installedApp.isActive = true }
@@ -236,16 +251,17 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
                                   authTeam: ALTTeam,
                                   updateLocalRecord: Bool) throws -> InstalledApp
     {
-        guard let appBundleFingerprint = self.context.appBundleFingerprint else {
+        guard self.context.appBundleFingerprint != nil else {
             throw OperationError.invalidParameters("InstallAppOperation: context.appBundleFingerprint is nil. CacheAppOperation must guarantee a fingerprint reference.")
         }
         
         let target = self.context.targetBundleIdentifier
-        let predicate = NSPredicate(
-            format: "(%K == %@) OR (%K == %@)",
-            #keyPath(InstalledApp.customBundleIdentifier), target,
-            #keyPath(InstalledApp.resignedBundleIdentifier), resignedAppBundle.bundleIdentifier
-        )
+        let exact = NSPredicate(format: "%K == %@", #keyPath(InstalledApp.resignedBundleIdentifier),
+                                resignedAppBundle.bundleIdentifier)
+        // A custom ID may also be used by another signing team.
+        let predicate = updateLocalRecord ? NSCompoundPredicate(orPredicateWithSubpredicates: [
+            exact, NSPredicate(format: "%K == %@", #keyPath(InstalledApp.customBundleIdentifier), target)
+        ]) : exact
         let customCertSerial = self.context.overrideSigningCertificate?.serialNumber
         let installedApp = try InstalledApp.first(
                                 satisfying: predicate,
@@ -259,63 +275,75 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
                             )
         if !Self.isDifferentSideStoreContainer(installedApp, resignedAppBundle)
             && (updateLocalRecord || installedApp.isInserted) {
-            installedApp.update(
-                resignedAppBundle: resignedAppBundle,
-                certificateSerialNumber: customCertSerial,
-                storeBuildVersion: storeBuildVersion
-            )
-            installedApp.certificateStatus = self.context.targetCertStatus ?? installedApp.certificateStatus
-            installedApp.customBundleIdentifier = context.customBundleIdentifier
-            installedApp.useMainProfile = context.useMainProfile
-            installedApp.appBundleFingerprint = appBundleFingerprint
-            let teamPredicate = NSPredicate(format: "%K == %@", #keyPath(Team.identifier), authTeam.identifier)
-            if let team = Team.first(satisfying: teamPredicate, in: backgroundContext) {
-                installedApp.team = team
-            }
-            if let storeApp {
-                let storeAppInContext = backgroundContext.object(with: storeApp.objectID) as? StoreApp
-                installedApp.storeApp = storeAppInContext
-                
-                if let contextTrack = self.context.releaseTrack {
-                    // 1. If we downloaded a version with a known release track, overwrite the track record
-                    installedApp.releaseTrack = contextTrack
-                } else if installedApp.releaseTrack == nil {
-                    // 2. Backward compatibility: if track was empty, initialize it with the store's active track
-                    if let trackEntity = storeAppInContext?.latestSupportedVersion?.releaseTrack {
-                        installedApp.releaseTrack = trackEntity
-                    }
+            try attachPackage(to: installedApp, in: backgroundContext, resignedAppBundle: resignedAppBundle,
+                              storeBuildVersion: storeBuildVersion, authTeam: authTeam)
+        }
+        return installedApp
+    }
+
+    private func attachPackage(to installedApp: InstalledApp, in backgroundContext: NSManagedObjectContext,
+                               resignedAppBundle: ALTApplication, storeBuildVersion: String?, authTeam: ALTTeam) throws {
+        guard let appBundleFingerprint = context.appBundleFingerprint else {
+            throw OperationError.invalidParameters("Missing cached app fingerprint.")
+        }
+        let customCertSerial = context.overrideSigningCertificate?.serialNumber
+        if installedApp.isDiscoveredRemoteApp {
+            installedApp.bundleIdentifier = context.bundleIdentifier
+        }
+        installedApp.update(
+            resignedAppBundle: resignedAppBundle,
+            certificateSerialNumber: customCertSerial,
+            storeBuildVersion: storeBuildVersion
+        )
+        installedApp.certificateStatus = self.context.targetCertStatus ?? installedApp.certificateStatus
+        installedApp.customBundleIdentifier = context.customBundleIdentifier
+        installedApp.useMainProfile = context.useMainProfile
+        installedApp.appBundleFingerprint = appBundleFingerprint
+        let teamPredicate = NSPredicate(format: "%K == %@", #keyPath(Team.identifier), authTeam.identifier)
+        if let team = Team.first(satisfying: teamPredicate, in: backgroundContext) {
+            installedApp.team = team
+        }
+        if let storeApp {
+            let storeAppInContext = backgroundContext.object(with: storeApp.objectID) as? StoreApp
+            installedApp.storeApp = storeAppInContext
+
+            if let contextTrack = self.context.releaseTrack {
+                // 1. If we downloaded a version with a known release track, overwrite the track record
+                installedApp.releaseTrack = backgroundContext.object(with: contextTrack.objectID) as? ReleaseTrack
+            } else if installedApp.releaseTrack == nil {
+                // 2. Backward compatibility: if track was empty, initialize it with the store's active track
+                if let trackEntity = storeAppInContext?.latestSupportedVersion?.releaseTrack {
+                    installedApp.releaseTrack = trackEntity
                 }
             }
-            // update alternate icon
-            switch context.alternateIconMode {
-                case .set(let alternateIconURL):
-                    guard FileManager.default.fileExists(atPath: alternateIconURL.path) else { break }
-                    installedApp.hasAlternateIcon = true
-                    guard alternateIconURL != installedApp.alternateIconURL else { break }
-                    do {
-                        try FileManager.default.copyItem(
-                            at: alternateIconURL,
-                            to: installedApp.alternateIconURL,
-                            shouldReplace: true
-                        )
-                        self.debugLog("[InstallAppOperation] Copied alternate icon at: \(alternateIconURL) to: \(installedApp.alternateIconURL)")
-                    } catch {
-                        self.debugLog("[InstallAppOperation] Failed to copy alternate icon: \(error)")
-                    }
-                case .remove:
-                    try? FileManager.default.removeItem(at: installedApp.alternateIconURL)
-                    installedApp.hasAlternateIcon = false
-                case .preserve:
-                    break
-            }
-
-            if let overrideProfile = self.context.overrideProvisioningProfile {
-                ProfileManager.shared.assignProfile(uuid: overrideProfile.uuid, for: installedApp.bundleIdentifier)
-                self.debugLog("[InstallAppOperation] Assigned profile '\(overrideProfile.name)' to installed app '\(installedApp.bundleIdentifier)'")
-            }
+        }
+        // update alternate icon
+        switch context.alternateIconMode {
+            case .set(let alternateIconURL):
+                guard FileManager.default.fileExists(atPath: alternateIconURL.path) else { break }
+                installedApp.hasAlternateIcon = true
+                guard alternateIconURL != installedApp.alternateIconURL else { break }
+                do {
+                    try FileManager.default.copyItem(
+                        at: alternateIconURL,
+                        to: installedApp.alternateIconURL,
+                        shouldReplace: true
+                    )
+                    self.debugLog("[InstallAppOperation] Copied alternate icon at: \(alternateIconURL) to: \(installedApp.alternateIconURL)")
+                } catch {
+                    self.debugLog("[InstallAppOperation] Failed to copy alternate icon: \(error)")
+                }
+            case .remove:
+                try? FileManager.default.removeItem(at: installedApp.alternateIconURL)
+                installedApp.hasAlternateIcon = false
+            case .preserve:
+                break
         }
 
-        return installedApp
+        if let overrideProfile = self.context.overrideProvisioningProfile {
+            ProfileManager.shared.assignProfile(uuid: overrideProfile.uuid, for: installedApp.bundleIdentifier)
+            self.debugLog("[InstallAppOperation] Assigned profile '\(overrideProfile.name)' to installed app '\(installedApp.bundleIdentifier)'")
+        }
     }
 
     private func fetchOrCreateExtensions(for resignedAppBundle: ALTApplication,

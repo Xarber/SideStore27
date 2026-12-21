@@ -371,6 +371,7 @@ final class PipelineRunner: Sendable
                 }
             } catch {
                 debugLog("[AppManager] perform(): Failed to save InstalledApp to database. \(error.localizedDescription)")
+                if DeviceOperationScope.target.kind != .local { throw error }
             }
             
             group.set(.success(result), forAppWithBundleIdentifier: bundleID)
